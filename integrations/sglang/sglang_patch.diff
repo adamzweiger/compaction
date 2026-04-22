@@ -1,0 +1,137 @@
+# Attention Matching KV compaction -- SGLang-side patch set.
+#
+# Line numbers reference sglang @ commit matching /tmp/repos/sglang at the
+# time this patch was written; SGLang evolves fast so you likely have to
+# re-anchor the hunks by hand. The hunks are minimal on purpose -- most of
+# the integration lives in `integrations/sglang/` in the compaction repo
+# and is pulled in by `import integrations.sglang`.
+#
+# Apply with `git apply --reject` then fix up the .rej files if needed.
+
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -708,6 +708,17 @@ class ServerArgs:
+     # PD disaggregation: can be "null" (not disaggregated), "prefill" (prefill-only), or "decode" (decode-only)
+     disaggregation_mode: Literal["null", "prefill", "decode"] = "null"
+     disaggregation_transfer_backend: str = "mooncake"
++
++    # Attention Matching KV compaction
++    # See `integrations/sglang/` in the compaction repo for the full design.
++    enable_kv_compaction: bool = False
++    kv_compaction_target_ratio: float = 0.1
++    kv_compaction_target_size: Optional[int] = None
++    kv_compaction_method: str = "AM-HighestAttnKeys"
++    kv_compaction_algorithm_kwargs: Optional[str] = None
++    kv_compaction_budget_path: Optional[str] = None
++    kv_compaction_query_config: str = "repeat"
++    kv_compaction_min_tokens: int = 256
++    kv_compaction_preserve_tail: int = 0
+     disaggregation_bootstrap_port: int = 8998
+
+@@ -6250,6 +6261,13 @@ class ServerArgs:
+             help="The backend for disaggregation transfer.",
+             default=ServerArgs.disaggregation_transfer_backend,
+         )
++
++        # --- Attention Matching KV compaction flags -----------------------
++        # The compaction repo ships `add_compaction_cli_args` which registers
++        # the full flag set. We import lazily so SGLang does not hard-depend
++        # on the compaction package at import time.
++        from integrations.sglang.config import add_compaction_cli_args
++        add_compaction_cli_args(parser)
+
+         parser.add_argument(
+             "--disaggregation-bootstrap-port",
+
+
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -<INIT-END>,6 +<INIT-END>,16 @@
+         # <existing scheduler __init__ tail>
+         ...
+
++        # --- Attention Matching KV compaction -----------------------------
++        self.compaction_config = None
++        if getattr(server_args, "enable_kv_compaction", False):
++            from integrations.sglang.config import make_from_server_args
++            self.compaction_config = make_from_server_args(server_args)
++            logger.info(
++                "KV compaction enabled: method=%s target_ratio=%.3f "
++                "target_size=%s budget=%s",
++                self.compaction_config.method,
++                self.compaction_config.target_ratio,
++                self.compaction_config.target_size,
++                self.compaction_config.budget_path,
++            )
++
+
+
+diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
+--- a/python/sglang/srt/disaggregation/prefill.py
++++ b/python/sglang/srt/disaggregation/prefill.py
+@@ -750,6 +750,12 @@ def send_kv_chunk(
+         """
+         Send a prefilled chunk to the decode server
+         """
++        # Attention Matching compaction. Rewrites the request's KV pool slots
++        # in place so the rest of this function gathers a smaller kv_indices.
++        if last_chunk and getattr(self, "compaction_config", None) is not None:
++            from integrations.sglang.prefill_hook import compaction_prefill_hook
++            compaction_prefill_hook(self, req, self.compaction_config)
++
+         page_size = self.token_to_kv_pool_allocator.page_size
+         start_idx = req.start_send_idx
+         end_idx = (
+
+
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -887,10 +887,18 @@ def _pre_alloc(self, req: Req) -> torch.Tensor:
+         assert (
+             req_pool_indices is not None
+         ), "req_pool_indices is full! There is a bug in memory estimation."
+
+-        # Alloc all tokens for the prebuilt req (except for the reserved input token for decoding)
+-        fill_len = len(req.origin_input_ids) + max(len(req.output_ids) - 1, 0)
++        # Alloc all tokens for the prebuilt req (except for the reserved input token for decoding).
++        # If the prefill worker compacted the KV cache, only allocate slots for
++        # the compacted length; `kv_original_seqlen` is preserved so the
++        # attention kernels can shift RoPE positions by
++        # (original - compacted) for the first decoded token.
++        compacted_seqlen = getattr(req, "kv_compacted_seqlen", None)
++        if compacted_seqlen is not None:
++            fill_len = compacted_seqlen + max(len(req.output_ids) - 1, 0)
++        else:
++            fill_len = len(req.origin_input_ids) + max(len(req.output_ids) - 1, 0)
+         req.kv_allocated_len = fill_len
+         req.kv_committed_len = fill_len
+
+
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -555,7 +555,20 @@ class ForwardBatch:
+         # Init position information
+         if ret.forward_mode.is_decode() or ret.forward_mode.is_target_verify():
+             if ret.positions is None:
+-                ret.positions = clamp_position(batch.seq_lens)
++                # With KV compaction the pool length (`seq_lens`) is smaller
++                # than the logical (original) sequence length. We add the
++                # per-request position offset so RoPE for the newly decoded
++                # token lands at its *original* position, matching the RoPE
++                # already baked into the compacted keys.
++                ret.positions = clamp_position(batch.seq_lens)
++                offsets = [
++                    getattr(r, "kv_position_offset", 0) for r in batch.reqs
++                ]
++                if any(off != 0 for off in offsets):
++                    ret.positions = ret.positions + torch.tensor(
++                        offsets, dtype=ret.positions.dtype,
++                        device=ret.positions.device,
++                    )
+         else:
+             assert isinstance(batch.extend_seq_lens, list)
+             assert isinstance(batch.extend_prefix_lens, list)
