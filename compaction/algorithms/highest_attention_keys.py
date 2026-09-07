@@ -159,6 +159,7 @@ class HighestAttentionKeysCompaction(CompactionAlgorithm):
         # QK matmul in original dtype; upcast for softmax
         scores_raw = queries @ K.T                                 # (n, T) original dtype
         scores32 = scores_raw.to(torch.float32) * inv_sqrt_d       # (n, T) fp32
+        unbiased_scores32 = scores32
         if attention_bias is not None:
             try:
                 bias32 = torch.broadcast_to(
@@ -216,8 +217,9 @@ class HighestAttentionKeysCompaction(CompactionAlgorithm):
             # Compute target for NNLS
             target = exp_scores.sum(dim=1)  # (n,) fp32
 
-            # Build design matrix M for NNLS
-            M = exp_scores[:, selected_indices_tensor]  # (n, t) fp32
+            # Fit the complete new bias, not a multiplier on the source bias.
+            # Keep the same per-query scale as the biased target.
+            M = torch.exp(unbiased_scores32[:, selected_indices_tensor] - max_scores)
 
             # Solve NNLS: min ||M B - target||^2, B >= 0
             B = self._nnls_pg(M, target, self.nnls_iters, self.nnls_lower_bound, self.nnls_upper_bound)  # (t,) fp32 (>=0)
